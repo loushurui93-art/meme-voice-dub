@@ -1,4 +1,4 @@
-# 🐧 Meme Voice Dub (`meme-voice-dub`)
+# 🐧 凑企鹅音效skill
 
 **让你的 AI Agent 秒变 B站 / 抖音整活配音师！**
 
@@ -25,39 +25,18 @@
 
 ---
 
-## 🚀 3 分钟零基础操作指引
+## 🚀 零基础操作指引
 
-### 第 1 步：安装 `uv`（轻量 Python 工具，装一次管永久）
+### 第 1 步：复制安装提示词发给你的 Agent 工具
 
-打开终端（Windows PowerShell 或 macOS/Linux 终端）运行：
+打开 **Antigravity / Claude Code / Codex / Cursor** 等任意 Agent 工具，直接复制下面这段话发给它，它会自动帮你安装好本 Skill（如果电脑没装 `uv` 也会一并装好）：
 
-- **Windows (PowerShell)**：
-  ```powershell
-  powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-  ```
-- **macOS / Linux**：
-  ```bash
-  curl -LsSf https://astral.sh/uv/install.sh | sh
-  ```
+```text
+请帮我安装这个 GitHub 仓库的全局 Skill：https://github.com/loushurui93-art/meme-voice-dub
+（可以优先使用 `npx skills add loushurui93-art/meme-voice-dub -g`，或克隆到全局技能目录并联接到我当前使用的 Agent；如果电脑还没有安装 uv，也请帮我一并安装。）安装完成后告诉我，我再把 Fish Audio API Key 发给你。
+```
 
-### 第 2 步：给你的 Agent 安装本 Skill
-
-- **方式 A（推荐，一行命令全局安装，自动兼容多种 Agent）**：
-  ```bash
-  npx skills add loushurui93-art/meme-voice-dub -g
-  ```
-- **方式 B（手动 Git 克隆）**：
-  克隆到对应 Agent 的全局技能目录（重启 Agent 或新开会话即可生效）：
-  ```bash
-  git clone https://github.com/loushurui93-art/meme-voice-dub.git ~/.agents/skills/meme-voice-dub
-  ```
-  常用 Agent 全局目录参考：
-  - **Antigravity**：`~/.agents/skills/meme-voice-dub`（原生自动发现）
-  - **Claude Code**：`~/.claude/skills/meme-voice-dub`
-  - **Codex**：`~/.codex/skills/meme-voice-dub`
-  - *Windows 用户克隆后也可直接运行 `scripts\install_global.ps1 -Mode Junction` 一键联接已检测到的 Agent 目录。*
-
-### 第 3 步：去 Fish Audio 免费拿一个 API Key
+### 第 2 步：去 Fish Audio 网站免费拿一个 API Key
 
 1. 打开 **[https://fish.audio/app/api-keys](https://fish.audio/app/api-keys)** 并登录 / 注册账号。
 2. 点击 **Create API Key**（创建一个新的 Key）。
@@ -111,7 +90,7 @@
 
 ## 🎭 内置预设音色一览
 
-已预绑定高赞中文公开社区模型，开箱即用，随时可用 `search-fish --bind` 替换：
+已预绑定高赞中文公开社区模型，开箱即用，随时可以直接让 Agent 帮你搜索替换：
 
 | 音色键 | 触发别名 | 风格特点 | 预绑定社区模型（ID） |
 | :--- | :--- | :--- | :--- |
@@ -131,28 +110,6 @@
 | `[pause:0.5s]` / `[pause:300ms]` | 插入精确静音停顿 | 插入静音 | 插入静音 | 不占字幕条 |
 | `[sfx:gugugaga]` / `【sfx:咕咕嘎嘎】` | 混入梗音效槽位 | 混入 WAV（缺失则回退朗读） | 同左 | 显示 `（咕咕嘎嘎）` |
 | `[sfx:manbo vol=+2dB]` | 带音量微调的音效 | 按 `+2dB` 混入 | 同左 | 显示 `（曼波！）` |
-
----
-
-## 🛠️ 命令行直接调用（开发者 / 自动化）
-
-```bash
-# 1. 环境体检
-uv run --project scripts python scripts/dub.py doctor
-
-# 2. 写入并校验 Fish Audio API Key（默认免费档 s2.1-pro-free）
-uv run --project scripts python scripts/dub.py config-fish --api-key "你的_FISH_API_KEY"
-
-# 3. 合成 MP3 + 同步 SRT
-uv run --project scripts python scripts/dub.py synth --voice 凑企鹅 --text-file script.txt --out demo.mp3 --srt
-
-# 4. 搜索并切换社区音色
-uv run --project scripts python scripts/dub.py search-fish "曼波"
-uv run --project scripts python scripts/dub.py search-fish "曼波" --bind manbo --pick 1
-
-# 5. 从视频/音频截取参考干音或梗音效
-uv run --project scripts python scripts/dub.py extract-ref --input clip.mp4 --type sfx --name gugugaga --start 00:01 --duration 1.5
-```
 
 ---
 
