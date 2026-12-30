@@ -1,0 +1,26 @@
+# Secrets (NEVER commit!)
+.env
+config/.env
+*.env.local
+
+# Virtual environments & local GPU models
+.venv/
+.venv-local/
+scripts/.venv/
+scripts/.venv-local/
+scripts/models/
+models/
+
+# Python caches & test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Generated audio & user scratch files
+demo_audio/
+*.mp3
+*.wav
+*.srt
+assets/voices/*.wav
+assets/sfx/*.wav

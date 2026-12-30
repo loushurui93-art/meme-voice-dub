@@ -1,0 +1,17 @@
+[project]
+name = "meme-voice-dub"
+version = "0.1.0"
+description = "Dual-engine meme voice dubbing CLI (Fish Audio + local Qwen3-TTS) with SFX mixing, loudnorm, and exact-sync SRT export."
+requires-python = ">=3.10"
+dependencies = [
+    "httpx[socks]>=0.27.0",
+    "pyyaml>=6.0.1",
+    "numpy>=1.26.0",
+    "soundfile>=0.12.1",
+    "imageio-ffmpeg>=0.5.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]

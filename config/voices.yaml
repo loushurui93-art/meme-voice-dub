@@ -1,0 +1,99 @@
+defaults:
+  engine: auto
+  fish_model: s2.1-pro-free
+  fish_request_delay_sec: 0.35
+  local_model_id: Qwen/Qwen3-TTS-12Hz-0.6B-Base
+  local_model_dir: ''
+  sample_rate: 44100
+  format: mp3
+  mp3_bitrate: 192k
+  loudnorm: true
+  target_lufs: -14.0
+  true_peak_db: -1.5
+  lra: 11.0
+  max_chars_per_segment: 22
+  segment_pause_sec: 0.22
+  missing_sfx: tts_fallback
+voices:
+  couqie:
+    display_name: 凑企鹅（高松灯/咕咕嘎嘎）
+    aliases:
+    - 凑企鹅
+    - 臭企鹅
+    - 高松灯
+    - 企鹅
+    - couqie
+    - penguin
+    language: Chinese
+    default_speed: 0.95
+    default_pause_sec: 0.28
+    fish:
+      reference_id: b4f70fdef5f943c2bf43db00e80ad680
+      search_query: 凑企鹅
+      fallback_queries:
+      - 高松灯
+      - 企鹅
+    local:
+      ref_audio: assets/voices/couqie.wav
+      ref_text: ''
+    style_notes: 偏软糯电波感、气声重、短句停顿多，适度使用……和[sigh]，情绪转折可插[sfx:gugugaga]
+  hajimi:
+    display_name: 哈基米（东海帝王/萌系元气）
+    aliases:
+    - 哈基米
+    - 东海帝王
+    - hachimi
+    - hajimi
+    language: Chinese
+    default_speed: 1.05
+    default_pause_sec: 0.18
+    fish:
+      reference_id: ae5adc6778ac459e8d6106b82f88fa2b
+      search_query: 哈基米
+      fallback_queries:
+      - 东海帝王
+    local:
+      ref_audio: assets/voices/hajimi.wav
+      ref_text: ''
+    style_notes: 轻快甜美、元气有节奏感，多用感叹号和短促语气词
+  manbo:
+    display_name: 曼波（诗歌剧/快节奏整活解说）
+    aliases:
+    - 曼波
+    - 诗歌剧
+    - manbo
+    language: Chinese
+    default_speed: 1.12
+    default_pause_sec: 0.15
+    fish:
+      reference_id: 0f08cacd3e354471a4b94dd00b4cc4a3
+      search_query: 曼波
+      fallback_queries:
+      - 诗歌剧
+    local:
+      ref_audio: assets/voices/manbo.wav
+      ref_text: ''
+    style_notes: 语速明快、网感强、情绪起伏大，适合科普/整活快剪旁白
+sfx:
+  gugugaga:
+    file: assets/sfx/gugugaga.wav
+    gain_db: 0.0
+    caption: （咕咕嘎嘎）
+    fallback_text: 咕咕嘎嘎！
+    aliases:
+    - 咕咕嘎嘎
+    - 企鹅叫
+  manbo:
+    file: assets/sfx/manbo.wav
+    gain_db: 0.0
+    caption: （曼波！）
+    fallback_text: 曼波！
+    aliases:
+    - 曼波音效
+  hajimi:
+    file: assets/sfx/hajimi.wav
+    gain_db: 0.0
+    caption: （哈基米~）
+    fallback_text: 哈基米~
+    aliases:
+    - 哈基米音效
