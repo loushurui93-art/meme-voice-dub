@@ -14,6 +14,14 @@ class FishAudioError(RuntimeError):
     """Actionable error raised when calling Fish Audio API."""
 
 
+def create_client(
+    timeout: float = 60.0,
+    transport: httpx.BaseTransport | None = None,
+) -> httpx.Client:
+    """Create a reusable HTTPX client for Fish Audio API (keep-alive across chunks)."""
+    return httpx.Client(base_url=FISH_API_BASE, timeout=timeout, transport=transport)
+
+
 def _headers(api_key: str, extra: dict[str, str] | None = None) -> dict[str, str]:
     headers = {"Authorization": f"Bearer {api_key}"}
     if extra:
@@ -44,8 +52,13 @@ def search_models(
     if language:
         params["language"] = language
 
-    with httpx.Client(base_url=FISH_API_BASE, timeout=timeout, transport=transport) as client:
-        resp = client.get("/model", headers=_headers(api_key), params=params)
+    try:
+        with create_client(timeout=timeout, transport=transport) as client:
+            resp = client.get("/model", headers=_headers(api_key), params=params)
+    except httpx.HTTPError as exc:
+        raise FishAudioError(
+            f"Fish Audio 网络请求失败（如开启代理请检查网络/代理状态）: {exc}"
+        ) from exc
 
     if resp.status_code == 401:
         raise FishAudioError("Fish Audio API Key 无效或已过期 (HTTP 401)，请检查 FISH_API_KEY。")
@@ -126,11 +139,12 @@ def synthesize_wav(
     timeout: float = 60.0,
     max_retries: int = 3,
     transport: httpx.BaseTransport | None = None,
+    client: httpx.Client | None = None,
     sleep_fn=time.sleep,
 ) -> tuple[bytes, bool]:
     """Call Fish Audio POST /v1/tts returning (wav_bytes, need_local_speed_postprocess).
 
-    If the selected model (such as `s3-pro-free`) rejects the `prosody` field with HTTP 400/422,
+    If the selected model (such as `s2.1-pro-free`) rejects the `prosody` field with HTTP 400/422,
     retries once without `prosody` and returns `need_local_speed_postprocess=True` so FFmpeg
     atempo can apply the requested speed cleanly.
     """
@@ -165,11 +179,22 @@ def synthesize_wav(
         },
     )
 
-    with httpx.Client(base_url=FISH_API_BASE, timeout=timeout, transport=transport) as client:
+    owns_client = client is None
+    active_client = client if client is not None else create_client(timeout=timeout, transport=transport)
+    try:
         attempt = 0
         with_prosody = include_prosody
         while True:
-            resp = client.post("/v1/tts", headers=headers, json=build_body(with_prosody))
+            try:
+                resp = active_client.post("/v1/tts", headers=headers, json=build_body(with_prosody))
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt < max_retries:
+                    sleep_fn(min(0.8 * (2**attempt), 8.0))
+                    attempt += 1
+                    continue
+                raise FishAudioError(
+                    f"Fish Audio 网络超时或连接失败（model={model}，如开启代理请检查网络状态）: {exc}"
+                ) from exc
 
             if resp.status_code == 200:
                 if not resp.content:
@@ -204,3 +229,6 @@ def synthesize_wav(
             raise FishAudioError(
                 f"Fish Audio 合成失败 (HTTP {resp.status_code}, model={model}): {resp.text[:400]}"
             )
+    finally:
+        if owns_client:
+            active_client.close()

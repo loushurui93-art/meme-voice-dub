@@ -42,13 +42,16 @@ uv run --project "<SKILL_DIR>/scripts" python "<SKILL_DIR>/scripts/dub.py" confi
    ```bash
    uv run --project "<SKILL_DIR>/scripts" python "<SKILL_DIR>/scripts/dub.py" synth --voice "<音色名或别名>" --text-file "<script.txt>" --out "<output.mp3>" --srt --json
    ```
+   - **Multi-character dialogue**: Omit `--voice` (or set a default) and put `[voice:couqie]`, `[voice:manbo]`, `[voice:hajimi]` directly inside the script. Pass `--speaker-prefix` to prepend `凑企鹅：` / `曼波：` to SRT subtitles. Both Fish Audio (keep-alive HTTP client) and local Qwen3-TTS (single model load) handle multi-speaker scripts cleanly.
+   - **Background music (BGM)**: Pass `--bgm "<music.mp3>" --bgm-vol -18 --bgm-fade 1.2` to auto-loop/trim, fade in/out, and RMS-balance background music underneath the voiceover without altering SRT timing.
    Key optional flags:
    - `--engine auto|fish|local` (default `auto` prefers Fish when `FISH_API_KEY` is set, else local)
    - `--fish-model s2.1-pro-free|s3-pro|s2.1-pro`
    - `--speed <float>` / `--pause <sec>` / `--max-chars <int>`
    - `--no-loudnorm` (loudnorm to `-14 LUFS` is ON by default for Bilibili/Douyin)
    - `--missing-sfx tts_fallback|skip|error` (default `tts_fallback`)
-   - `--srt-out <path>` / `--no-sfx-captions`
+   - `--srt-out <path>` / `--speaker-prefix` / `--no-sfx-captions`
+   - `--bgm <path>` / `--bgm-vol <dB>` / `--bgm-fade <sec>`
    - `--auto-bind` (persist auto-matched Fish model ID into `config/voices.yaml`)
 
 4. **Report results cleanly**:
@@ -61,9 +64,9 @@ uv run --project "<SKILL_DIR>/scripts" python "<SKILL_DIR>/scripts/dub.py" confi
   ```bash
   uv run --project "<SKILL_DIR>/scripts" python "<SKILL_DIR>/scripts/dub.py" voices
   ```
-- Search & bind a Fish Audio community model (requires `FISH_API_KEY`):
+- Search & bind a Fish Audio community model (requires `FISH_API_KEY`; automatically creates a new voice entry in `config/voices.yaml` if `<voice_key>` does not exist yet):
   ```bash
-  uv run --project "<SKILL_DIR>/scripts" python "<SKILL_DIR>/scripts/dub.py" search-fish "凑企鹅" --bind couqie --pick 1
+  uv run --project "<SKILL_DIR>/scripts" python "<SKILL_DIR>/scripts/dub.py" search-fish "派蒙" --bind paimon --pick 1 --aliases "派蒙,应急食品"
   ```
 - Slice a local voice reference clip (3–15s dry vocal) or meme SFX WAV from any video/audio file and auto-register it in `config/voices.yaml`:
   ```bash

@@ -97,23 +97,30 @@ def check_local_ready(scripts_dir: Path, model_dir: str = "") -> dict[str, Any]:
     }
 
 
-def synthesize_batch(
+def synthesize_multi_speaker_batch(
     scripts_dir: Path,
-    chunks: list[str],
-    ref_audio: Path,
-    ref_text: str,
-    language: str,
+    items: list[dict[str, str]],
+    speakers: dict[str, dict[str, Any]],
     model_id_or_path: str,
     work_dir: Path,
 ) -> list[Path]:
-    """Execute local_qwen_worker.py on a batch of chunks and return rendered WAV paths."""
-    if not chunks:
+    """Execute local_qwen_worker.py once for one or multiple speakers."""
+    if not items:
         return []
-    ref_audio = Path(ref_audio)
-    if not ref_audio.is_file():
-        raise LocalQwenError(
-            f"本地参考干音不存在：{ref_audio}。请先用 `dub.py extract-ref --type voice` 截取 3～15 秒干声。"
-        )
+
+    resolved_speakers: dict[str, dict[str, str]] = {}
+    for key, spec in speakers.items():
+        ref_audio = Path(spec["ref_audio"])
+        if not ref_audio.is_file():
+            raise LocalQwenError(
+                f"本地参考干音不存在（{key}）：{ref_audio}。"
+                f"请先用 `dub.py extract-ref --type voice --name {key}` 截取 3～15 秒干声。"
+            )
+        resolved_speakers[str(key)] = {
+            "ref_audio": str(ref_audio.resolve()),
+            "ref_text": str(spec.get("ref_text") or ""),
+            "language": str(spec.get("language") or "Chinese"),
+        }
 
     info = resolve_local_python(scripts_dir)
     if not info.get("has_qwen_tts"):
@@ -125,16 +132,21 @@ def synthesize_batch(
     work_dir.mkdir(parents=True, exist_ok=True)
     out_paths: list[Path] = []
     job_chunks: list[dict[str, Any]] = []
-    for idx, text in enumerate(chunks):
+    for idx, item in enumerate(items):
         out_wav = work_dir / f"local_chunk_{idx:04d}.wav"
         out_paths.append(out_wav)
-        job_chunks.append({"index": idx, "text": text, "out_wav": str(out_wav)})
+        job_chunks.append(
+            {
+                "index": idx,
+                "voice_key": str(item["voice_key"]),
+                "text": str(item["text"]),
+                "out_wav": str(out_wav),
+            }
+        )
 
     job = {
         "model_id_or_path": model_id_or_path,
-        "ref_audio": str(ref_audio.resolve()),
-        "ref_text": ref_text or "",
-        "language": language or "Chinese",
+        "speakers": resolved_speakers,
         "chunks": job_chunks,
     }
     job_json = work_dir / "qwen_job.json"
@@ -161,3 +173,28 @@ def synthesize_batch(
         raise LocalQwenError(f"本地推理未产出预期音频文件：{', '.join(str(p) for p in missing)}")
 
     return out_paths
+
+
+def synthesize_batch(
+    scripts_dir: Path,
+    chunks: list[str],
+    ref_audio: Path,
+    ref_text: str,
+    language: str,
+    model_id_or_path: str,
+    work_dir: Path,
+) -> list[Path]:
+    """Single-speaker convenience wrapper around synthesize_multi_speaker_batch."""
+    return synthesize_multi_speaker_batch(
+        scripts_dir=scripts_dir,
+        items=[{"voice_key": "default", "text": text} for text in chunks],
+        speakers={
+            "default": {
+                "ref_audio": ref_audio,
+                "ref_text": ref_text,
+                "language": language,
+            }
+        },
+        model_id_or_path=model_id_or_path,
+        work_dir=work_dir,
+    )

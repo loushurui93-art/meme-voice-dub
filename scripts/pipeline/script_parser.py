@@ -25,12 +25,17 @@ class PauseCue:
     duration_sec: float
 
 
-ScriptToken = Union[SpeechChunk, SfxCue, PauseCue]
+@dataclass(frozen=True)
+class VoiceSwitchCue:
+    voice: str
 
-# Matches inline directives: [sfx:name], [sfx:name vol=+2dB], [pause:0.5s], [pause:500ms]
+
+ScriptToken = Union[SpeechChunk, SfxCue, PauseCue, VoiceSwitchCue]
+
+# Matches inline directives: [sfx:name], [sfx:name vol=+2dB], [pause:0.5s], [pause:500ms], [voice:couqie]
 # Also accepts full-width brackets 【...】.
 DIRECTIVE_RE = re.compile(
-    r"[\[\【]\s*(sfx|pause)\s*[:：]\s*([^\]】]+?)\s*[\]\】]",
+    r"[\[\【]\s*(sfx|pause|voice)\s*[:：]\s*([^\]】]+?)\s*[\]\】]",
     re.IGNORECASE,
 )
 
@@ -208,8 +213,15 @@ def _parse_pause_body(body: str) -> PauseCue:
     return PauseCue(duration_sec=duration_sec)
 
 
+def _parse_voice_body(body: str) -> VoiceSwitchCue:
+    name = body.strip()
+    if not name:
+        raise ValueError("Empty voice name in [voice:...] directive")
+    return VoiceSwitchCue(voice=name)
+
+
 def parse_script(text: str, max_chars: int = 22) -> list[ScriptToken]:
-    """Parse narration text with inline [sfx:...] and [pause:...] directives."""
+    """Parse narration text with inline [sfx:...], [pause:...], and [voice:...] directives."""
     tokens: list[ScriptToken] = []
     cursor = 0
 
@@ -224,6 +236,8 @@ def parse_script(text: str, max_chars: int = 22) -> list[ScriptToken]:
             tokens.append(_parse_sfx_body(body))
         elif kind == "pause":
             tokens.append(_parse_pause_body(body))
+        elif kind == "voice":
+            tokens.append(_parse_voice_body(body))
         cursor = match.end()
 
     after = text[cursor:]

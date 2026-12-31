@@ -64,18 +64,12 @@ def _run_ffmpeg(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return proc
 
 
-def _resample_linear(audio: np.ndarray, src_sr: int, target_sr: int) -> np.ndarray:
-    if src_sr == target_sr or audio.size == 0:
-        return audio.astype(np.float32, copy=False)
-    ratio = target_sr / float(src_sr)
-    out_len = max(1, int(round(audio.shape[0] * ratio)))
-    x_old = np.linspace(0.0, 1.0, num=audio.shape[0], endpoint=False)
-    x_new = np.linspace(0.0, 1.0, num=out_len, endpoint=False)
-    return np.interp(x_new, x_old, audio).astype(np.float32)
-
-
 def load_audio_mono(path: Path, target_sr: int) -> np.ndarray:
-    """Decode any audio/video file to mono float32 PCM at target_sr."""
+    """Decode any audio/video file to mono float32 PCM at target_sr.
+
+    Uses soundfile directly when sample rate already matches target_sr; otherwise delegates
+    resampling to FFmpeg's anti-aliased polyphase resampler instead of linear interpolation.
+    """
     path = Path(path)
     if not path.is_file():
         raise FileNotFoundError(f"Audio file not found: {path}")
@@ -83,12 +77,14 @@ def load_audio_mono(path: Path, target_sr: int) -> np.ndarray:
     ext = path.suffix.lower()
     if ext in {".wav", ".flac", ".ogg"}:
         try:
-            data, src_sr = sf.read(str(path), dtype="float32", always_2d=False)
-            if data.ndim > 1:
-                data = np.mean(data, axis=1)
-            return _resample_linear(data.astype(np.float32), src_sr, target_sr)
+            info = sf.info(str(path))
+            if info.samplerate == target_sr:
+                data, _ = sf.read(str(path), dtype="float32", always_2d=False)
+                if data.ndim > 1:
+                    data = np.mean(data, axis=1)
+                return data.astype(np.float32)
         except Exception:
-            pass  # Fall through to ffmpeg decoding for unusual codecs
+            pass  # Fall through to ffmpeg decoding/resampling for unusual codecs
 
     ffmpeg = resolve_ffmpeg()
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
@@ -236,6 +232,72 @@ def stitch_timeline(
     if not segments:
         return np.zeros(0, dtype=np.float32), []
     return np.concatenate(segments).astype(np.float32), subtitles
+
+
+def mix_bgm(
+    voice_audio: np.ndarray,
+    sr: int,
+    bgm_path: Path,
+    bgm_gain_db: float = -18.0,
+    fade_sec: float = 1.2,
+) -> np.ndarray:
+    """Loop/trim a BGM track to exact voice_audio length and mix underneath cleanly."""
+    if voice_audio.size == 0:
+        return voice_audio.astype(np.float32, copy=False)
+
+    bgm = load_audio_mono(Path(bgm_path), target_sr=sr)
+    if bgm.size == 0:
+        return voice_audio.astype(np.float32, copy=False)
+
+    target_len = voice_audio.shape[0]
+    if bgm.shape[0] < target_len:
+        # Loop BGM with a tiny crossfade seam when long enough to avoid clicks
+        xfade = min(int(sr * 0.03), bgm.shape[0] // 4)
+        if xfade > 4 and bgm.shape[0] > xfade * 2:
+            looped = bgm.copy()
+            while looped.shape[0] < target_len:
+                ramp_out = np.linspace(1.0, 0.0, xfade, dtype=np.float32)
+                ramp_in = 1.0 - ramp_out
+                overlap = looped[-xfade:] * ramp_out + bgm[:xfade] * ramp_in
+                looped = np.concatenate([looped[:-xfade], overlap, bgm[xfade:]])
+            bgm = looped[:target_len]
+        else:
+            reps = int(np.ceil(target_len / float(bgm.shape[0])))
+            bgm = np.tile(bgm, reps)[:target_len]
+    else:
+        bgm = bgm[:target_len].copy()
+
+    # Balance levels relative to RMS so quiet/loud BGM tracks behave predictably
+    voice = voice_audio.astype(np.float32)
+    voice_rms = float(np.sqrt(np.mean(np.square(voice))))
+    bgm_rms = float(np.sqrt(np.mean(np.square(bgm))))
+    target_voice_rms = float(10.0 ** (-18.0 / 20.0))
+
+    if voice_rms > 1e-5:
+        voice_scaled = voice * (target_voice_rms / voice_rms)
+    else:
+        voice_scaled = voice
+
+    if bgm_rms > 1e-6:
+        target_bgm_rms = float(10.0 ** ((-18.0 + float(bgm_gain_db)) / 20.0))
+        bgm_scaled = bgm * (target_bgm_rms / bgm_rms)
+    else:
+        bgm_scaled = bgm
+
+    dur_sec = target_len / float(sr)
+    if fade_sec > 0 and target_len > 4:
+        fade_in_n = min(int(round(min(fade_sec, dur_sec * 0.2) * sr)), target_len // 2)
+        fade_out_n = min(int(round(min(fade_sec, dur_sec * 0.25) * sr)), target_len // 2)
+        if fade_in_n > 1:
+            bgm_scaled[:fade_in_n] *= np.linspace(0.0, 1.0, fade_in_n, dtype=np.float32)
+        if fade_out_n > 1:
+            bgm_scaled[-fade_out_n:] *= np.linspace(1.0, 0.0, fade_out_n, dtype=np.float32)
+
+    mixed = voice_scaled + bgm_scaled
+    peak = float(np.max(np.abs(mixed)))
+    if peak > 0.99:
+        mixed = mixed * (0.99 / peak)
+    return mixed.astype(np.float32)
 
 
 def export_audio(

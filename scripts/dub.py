@@ -3,8 +3,9 @@
 Subcommands:
   doctor       Check FFmpeg, Fish Audio API key, local Qwen3-TTS venv/CUDA, voices, and SFX files.
   voices       List configured voices, aliases, bindings, and SFX slots.
-  search-fish  Search Fish Audio community/workspace voice models and optionally bind to voices.yaml.
-  synth        Synthesize narration audio (MP3/WAV) with SFX mixing, loudnorm, and exact-sync SRT.
+  config-fish  Save and verify Fish Audio API key in config/.env (masked output).
+  search-fish  Search Fish Audio community/workspace voice models and bind or register new voices.
+  synth        Synthesize narration audio (MP3/WAV) with multi-speaker, BGM, SFX, loudnorm, and SRT.
   extract-ref  Slice a reference voice or SFX WAV from any local video/audio file and register it.
 """
 
@@ -13,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -21,6 +23,8 @@ from typing import Any
 
 import numpy as np
 import yaml
+
+VERSION = "0.2.0"
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPTS_DIR.parent
@@ -61,7 +65,7 @@ def save_config(cfg: dict[str, Any]) -> None:
     )
 
 
-def resolve_voice(cfg: dict[str, Any], query: str) -> tuple[str, dict[str, Any]]:
+def _find_voice(cfg: dict[str, Any], query: str) -> tuple[str, dict[str, Any]] | None:
     voices: dict[str, Any] = cfg.get("voices") or {}
     q = query.strip()
     if q in voices:
@@ -76,8 +80,21 @@ def resolve_voice(cfg: dict[str, Any], query: str) -> tuple[str, dict[str, Any]]
         disp = str(vcfg.get("display_name") or "").strip().lower()
         if disp and q_low == disp:
             return key, vcfg
-    available = ", ".join(voices.keys())
+    return None
+
+
+def resolve_voice(cfg: dict[str, Any], query: str) -> tuple[str, dict[str, Any]]:
+    hit = _find_voice(cfg, query)
+    if hit is not None:
+        return hit
+    available = ", ".join((cfg.get("voices") or {}).keys())
     raise SystemExit(f"错误：未找到音色 `{query}`。可用音色键：{available}（可运行 `dub.py voices` 查看全部别名）")
+
+
+def _speaker_short_name(voice_cfg: dict[str, Any], voice_key: str) -> str:
+    display = str(voice_cfg.get("display_name") or voice_key).strip()
+    short = re.split(r"[（(]", display, maxsplit=1)[0].strip()
+    return short or voice_key
 
 
 def resolve_sfx(cfg: dict[str, Any], query: str) -> tuple[str | None, dict[str, Any] | None]:
@@ -103,26 +120,37 @@ def resolve_asset_path(rel_or_abs: str) -> Path:
 def _select_engine(
     requested: str,
     api_key: str,
-    voice_key: str,
-    voice_cfg: dict[str, Any],
+    active_voices: list[tuple[str, dict[str, Any]]],
     ref_audio_override: Path | None,
-    local_info: dict[str, Any],
-) -> str:
+    local_info_fn,
+) -> tuple[str, dict[str, Any] | None]:
+    if requested == "local":
+        return "local", local_info_fn()
     if requested != "auto":
-        return requested
+        return requested, None
 
-    fish_cfg = voice_cfg.get("fish") or {}
-    fish_has_target = bool(fish_cfg.get("reference_id") or fish_cfg.get("search_query"))
-    if api_key and fish_has_target:
-        return "fish"
-
-    local_cfg = voice_cfg.get("local") or {}
-    local_ref = ref_audio_override or (
-        resolve_asset_path(str(local_cfg["ref_audio"])) if local_cfg.get("ref_audio") else None
+    all_fish_ready = bool(active_voices) and all(
+        bool((vcfg.get("fish") or {}).get("reference_id") or (vcfg.get("fish") or {}).get("search_query"))
+        for _, vcfg in active_voices
     )
-    if local_info.get("ready") and local_ref and local_ref.is_file():
-        return "local"
+    if api_key and all_fish_ready:
+        return "fish", None
 
+    local_info = local_info_fn()
+    if local_info.get("ready") and active_voices:
+        all_local_refs = True
+        for _, vcfg in active_voices:
+            local_cfg = vcfg.get("local") or {}
+            local_ref = ref_audio_override if len(active_voices) == 1 and ref_audio_override else (
+                resolve_asset_path(str(local_cfg["ref_audio"])) if local_cfg.get("ref_audio") else None
+            )
+            if not (local_ref and local_ref.is_file()):
+                all_local_refs = False
+                break
+        if all_local_refs:
+            return "local", local_info
+
+    voice_key = active_voices[0][0] if active_voices else "couqie"
     env_file_hint = str(ENV_PATH)
     install_ps1 = str(SCRIPTS_DIR / "install_local_engine.ps1")
     raise SystemExit(
@@ -376,44 +404,125 @@ def cmd_search_fish(args: argparse.Namespace) -> int:
             return 1
         selected = hits[pick_idx]
         cfg = load_config()
-        voice_key, voice_cfg = resolve_voice(cfg, args.bind)
-        voice_cfg.setdefault("fish", {})["reference_id"] = selected["id"]
-        save_config(cfg)
-        print(
-            f"\n已将音色 `{voice_key}` 绑定到 Fish 模型: {selected['title']} ({selected['id']})"
-        )
+        existing = _find_voice(cfg, args.bind)
+        if existing is not None:
+            voice_key, voice_cfg = existing
+            voice_cfg.setdefault("fish", {})["reference_id"] = selected["id"]
+            if args.speed is not None:
+                voice_cfg["default_speed"] = float(args.speed)
+            save_config(cfg)
+            print(
+                f"\n已将音色 `{voice_key}` 绑定到 Fish 模型: {selected['title']} ({selected['id']})"
+            )
+        else:
+            new_key = args.bind.strip()
+            extra_aliases = [
+                a.strip() for a in str(args.aliases or "").split(",") if a.strip()
+            ]
+            aliases: list[str] = []
+            for cand in [new_key, args.query.strip(), selected["title"].strip(), *extra_aliases]:
+                if cand and cand not in aliases:
+                    aliases.append(cand)
+            cfg.setdefault("voices", {})[new_key] = {
+                "display_name": selected["title"] or new_key,
+                "aliases": aliases,
+                "language": "Chinese",
+                "default_speed": float(args.speed) if args.speed is not None else 1.0,
+                "default_pause_sec": 0.22,
+                "fish": {
+                    "reference_id": selected["id"],
+                    "search_query": args.query.strip(),
+                    "fallback_queries": [],
+                },
+                "local": {
+                    "ref_audio": f"assets/voices/{new_key}.wav",
+                    "ref_text": "",
+                },
+                "style_notes": "",
+            }
+            save_config(cfg)
+            print(
+                f"\n已新增并绑定音色 `{new_key}` -> {selected['title']} ({selected['id']})"
+            )
     return 0
+
+
+def _next_meaningful_token(
+    tokens: list[script_parser.ScriptToken],
+    start_idx: int,
+) -> script_parser.ScriptToken | None:
+    """Return next token after start_idx ignoring pure VoiceSwitchCue directives."""
+    for tok in tokens[start_idx + 1 :]:
+        if not isinstance(tok, script_parser.VoiceSwitchCue):
+            return tok
+    return None
 
 
 def _build_resolved_actions(
     tokens: list[script_parser.ScriptToken],
     cfg: dict[str, Any],
-    default_pause: float,
+    initial_voice: tuple[str, dict[str, Any]] | None,
+    explicit_speed: float | None,
+    explicit_pause: float | None,
+    fallback_pause: float,
     missing_sfx_policy: str,
     sfx_captions: bool,
+    speaker_prefix: bool,
     warnings: list[str],
 ) -> list[dict[str, Any]]:
     """Flatten tokens into synthesis/sfx/pause actions before invoking TTS engines."""
     actions: list[dict[str, Any]] = []
+    current_voice = initial_voice
+
+    def _compute_trailing_pause(idx: int, vcfg: dict[str, Any] | None) -> float:
+        nxt = _next_meaningful_token(tokens, idx)
+        if nxt is None or isinstance(nxt, script_parser.PauseCue):
+            return 0.0
+        if explicit_pause is not None:
+            return float(explicit_pause)
+        if vcfg is not None:
+            return float(vcfg.get("default_pause_sec") or fallback_pause)
+        return float(fallback_pause)
+
+    def _require_voice(context: str) -> tuple[str, dict[str, Any]]:
+        if current_voice is None:
+            raise SystemExit(
+                f"错误：在 {context} 之前未指定音色。请传 `--voice <音色名>` 或在文案开头写 `[voice:<音色名>]`。"
+            )
+        return current_voice
+
     for idx, tok in enumerate(tokens):
+        if isinstance(tok, script_parser.VoiceSwitchCue):
+            current_voice = resolve_voice(cfg, tok.voice)
+            continue
+
         if isinstance(tok, script_parser.PauseCue):
             actions.append({"kind": "pause", "duration_sec": tok.duration_sec})
             continue
 
         if isinstance(tok, script_parser.SpeechChunk):
+            vkey, vcfg = _require_voice(f"文本「{tok.subtitle_text[:10]}」")
+            spd = float(explicit_speed) if explicit_speed is not None else float(vcfg.get("default_speed") or 1.0)
+            sub_txt = tok.subtitle_text
+            if speaker_prefix and sub_txt:
+                sub_txt = f"{_speaker_short_name(vcfg, vkey)}：{sub_txt}"
             actions.append(
                 {
                     "kind": "speech",
+                    "voice_key": vkey,
+                    "voice_cfg": vcfg,
+                    "speed": spd,
                     "text_raw": tok.text_raw,
                     "text_plain": tok.text_plain,
-                    "subtitle_text": tok.subtitle_text,
-                    "trailing_pause_sec": default_pause if idx < len(tokens) - 1 else 0.0,
+                    "subtitle_text": sub_txt,
+                    "trailing_pause_sec": _compute_trailing_pause(idx, vcfg),
                 }
             )
             continue
 
         if isinstance(tok, script_parser.SfxCue):
             sfx_key, scfg = resolve_sfx(cfg, tok.name)
+            cur_vcfg = current_voice[1] if current_voice is not None else None
             if scfg is None:
                 msg = f"未登记的音效槽位 [sfx:{tok.name}]"
                 if missing_sfx_policy == "error":
@@ -421,15 +530,20 @@ def _build_resolved_actions(
                 if missing_sfx_policy == "skip":
                     warnings.append(f"{msg}，已跳过")
                     continue
+                vkey, vcfg = _require_voice(f"音效回退 [sfx:{tok.name}]")
+                spd = float(explicit_speed) if explicit_speed is not None else float(vcfg.get("default_speed") or 1.0)
                 fallback_text = f"{tok.name}！"
                 warnings.append(f"{msg}，已回退用当前音色朗读：{fallback_text}")
                 actions.append(
                     {
                         "kind": "speech",
+                        "voice_key": vkey,
+                        "voice_cfg": vcfg,
+                        "speed": spd,
                         "text_raw": fallback_text,
                         "text_plain": fallback_text,
                         "subtitle_text": f"（{tok.name}）" if sfx_captions else "",
-                        "trailing_pause_sec": default_pause if idx < len(tokens) - 1 else 0.0,
+                        "trailing_pause_sec": _compute_trailing_pause(idx, vcfg),
                     }
                 )
                 continue
@@ -445,7 +559,7 @@ def _build_resolved_actions(
                         "path": sfx_path,
                         "gain_db": gain_db,
                         "subtitle_text": caption,
-                        "trailing_pause_sec": default_pause if idx < len(tokens) - 1 else 0.0,
+                        "trailing_pause_sec": _compute_trailing_pause(idx, cur_vcfg),
                     }
                 )
             else:
@@ -455,15 +569,20 @@ def _build_resolved_actions(
                 if missing_sfx_policy == "skip":
                     warnings.append(f"{msg}，已跳过")
                     continue
+                vkey, vcfg = _require_voice(f"音效回退 [sfx:{tok.name}]")
+                spd = float(explicit_speed) if explicit_speed is not None else float(vcfg.get("default_speed") or 1.0)
                 fallback_text = str(scfg.get("fallback_text") or f"{sfx_key}！")
                 warnings.append(f"{msg}，已回退用当前音色朗读：{fallback_text}")
                 actions.append(
                     {
                         "kind": "speech",
+                        "voice_key": vkey,
+                        "voice_cfg": vcfg,
+                        "speed": spd,
                         "text_raw": fallback_text,
                         "text_plain": fallback_text,
                         "subtitle_text": caption,
-                        "trailing_pause_sec": default_pause if idx < len(tokens) - 1 else 0.0,
+                        "trailing_pause_sec": _compute_trailing_pause(idx, vcfg),
                     }
                 )
     return actions
@@ -472,20 +591,17 @@ def _build_resolved_actions(
 def cmd_synth(args: argparse.Namespace) -> int:
     cfg = load_config()
     defaults = cfg.get("defaults") or {}
-    voice_key, voice_cfg = resolve_voice(cfg, args.voice)
+    initial_voice = resolve_voice(cfg, args.voice) if args.voice else None
 
     if args.text_file:
-        text = Path(args.text_file).read_text(encoding="utf-8")
+        text = Path(args.text_file).read_text(encoding="utf-8-sig")
     else:
         text = args.text
 
     max_chars = int(args.max_chars or defaults.get("max_chars_per_segment") or 22)
-    speed = float(args.speed) if args.speed is not None else float(voice_cfg.get("default_speed") or 1.0)
-    pause_sec = (
-        float(args.pause)
-        if args.pause is not None
-        else float(voice_cfg.get("default_pause_sec") or defaults.get("segment_pause_sec") or 0.22)
-    )
+    explicit_speed = float(args.speed) if args.speed is not None else None
+    explicit_pause = float(args.pause) if args.pause is not None else None
+    fallback_pause = float(defaults.get("segment_pause_sec") or 0.22)
     sr = int(defaults.get("sample_rate") or 44100)
     missing_sfx_policy = args.missing_sfx or str(defaults.get("missing_sfx") or "tts_fallback")
     loudnorm = not args.no_loudnorm and bool(defaults.get("loudnorm", True))
@@ -494,6 +610,7 @@ def cmd_synth(args: argparse.Namespace) -> int:
     lra = float(defaults.get("lra") or 11.0)
     mp3_bitrate = str(defaults.get("mp3_bitrate") or "192k")
     sfx_captions = not args.no_sfx_captions
+    speaker_prefix = bool(args.speaker_prefix)
 
     tokens = script_parser.parse_script(text, max_chars=max_chars)
     if not tokens:
@@ -503,13 +620,27 @@ def cmd_synth(args: argparse.Namespace) -> int:
     actions = _build_resolved_actions(
         tokens=tokens,
         cfg=cfg,
-        default_pause=pause_sec,
+        initial_voice=initial_voice,
+        explicit_speed=explicit_speed,
+        explicit_pause=explicit_pause,
+        fallback_pause=fallback_pause,
         missing_sfx_policy=missing_sfx_policy,
         sfx_captions=sfx_captions,
+        speaker_prefix=speaker_prefix,
         warnings=warnings,
     )
     if not actions:
         raise SystemExit("错误：没有可合成的语音或音效片段。")
+
+    speech_actions = [a for a in actions if a["kind"] == "speech"]
+    active_voices_map: dict[str, dict[str, Any]] = {}
+    for a in speech_actions:
+        active_voices_map.setdefault(a["voice_key"], a["voice_cfg"])
+    if not active_voices_map and initial_voice is not None:
+        active_voices_map[initial_voice[0]] = initial_voice[1]
+    active_voices = list(active_voices_map.items())
+    voices_used = [k for k, _ in active_voices]
+    primary_voice_key = voices_used[0] if voices_used else (initial_voice[0] if initial_voice else "")
 
     api_key = os.environ.get("FISH_API_KEY", "").strip()
     local_model_dir = (
@@ -517,22 +648,21 @@ def cmd_synth(args: argparse.Namespace) -> int:
         or os.environ.get("QWEN_TTS_MODEL_DIR", "").strip()
         or str(defaults.get("local_model_dir") or "").strip()
     )
-    local_info = local_qwen_engine.check_local_ready(SCRIPTS_DIR, local_model_dir)
     ref_audio_override = Path(args.ref_audio) if args.ref_audio else None
 
-    engine_used = _select_engine(
+    # Lazy local-engine probe avoids spawning a subprocess when Fish Audio handles the run.
+    engine_used, _ = _select_engine(
         requested=args.engine,
         api_key=api_key,
-        voice_key=voice_key,
-        voice_cfg=voice_cfg,
+        active_voices=active_voices,
         ref_audio_override=ref_audio_override,
-        local_info=local_info,
+        local_info_fn=lambda: local_qwen_engine.check_local_ready(SCRIPTS_DIR, local_model_dir),
     )
 
-    speech_actions = [a for a in actions if a["kind"] == "speech"]
     speech_audios: dict[int, np.ndarray] = {}
-    fish_ref_id_used = ""
+    fish_ref_ids_used: dict[str, str] = {}
     fish_model_used = ""
+    bgm_applied = False
 
     with tempfile.TemporaryDirectory(prefix="meme_dub_") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
@@ -544,67 +674,86 @@ def cmd_synth(args: argparse.Namespace) -> int:
                 or str(defaults.get("fish_model") or "s2.1-pro-free")
             )
             delay_sec = float(defaults.get("fish_request_delay_sec") or 0.35)
-            if args.reference_id:
-                fish_ref_id_used = args.reference_id.strip()
-            else:
-                try:
-                    fish_ref_id_used, matched_title, was_auto = fish_engine.resolve_reference_id(
-                        api_key, voice_cfg
-                    )
-                except fish_engine.FishAudioError as exc:
-                    print(f"错误: {exc}", file=sys.stderr)
-                    return 1
-                if was_auto:
-                    warnings.append(
-                        f"自动匹配 Fish 音色: {matched_title} ({fish_ref_id_used})"
-                    )
-                    if args.auto_bind:
-                        cfg["voices"][voice_key].setdefault("fish", {})["reference_id"] = fish_ref_id_used
-                        save_config(cfg)
+            config_dirty = False
 
-            for s_idx, action in enumerate(speech_actions):
-                if s_idx > 0 and delay_sec > 0:
-                    time.sleep(delay_sec)
+            for vkey, vcfg in active_voices:
+                if args.reference_id and len(active_voices) == 1:
+                    fish_ref_ids_used[vkey] = args.reference_id.strip()
+                    continue
                 try:
-                    wav_bytes, need_local_speed = fish_engine.synthesize_wav(
-                        api_key=api_key,
-                        text=action["text_raw"],
-                        reference_id=fish_ref_id_used,
-                        model=fish_model_used,
-                        speed=speed,
+                    ref_id, matched_title, was_auto = fish_engine.resolve_reference_id(
+                        api_key, vcfg
                     )
                 except fish_engine.FishAudioError as exc:
                     print(f"错误: {exc}", file=sys.stderr)
                     return 1
-                chunk_wav = tmp_dir / f"fish_{s_idx:04d}.wav"
-                chunk_wav.write_bytes(wav_bytes)
-                clip = audio_post.load_audio_mono(chunk_wav, target_sr=sr)
-                if need_local_speed and abs(speed - 1.0) > 0.01:
-                    clip = audio_post.apply_speed_atempo(clip, sr, speed)
-                speech_audios[id(action)] = clip
+                fish_ref_ids_used[vkey] = ref_id
+                if was_auto:
+                    warnings.append(f"自动匹配 Fish 音色 [{vkey}]: {matched_title} ({ref_id})")
+                    if args.auto_bind:
+                        cfg["voices"][vkey].setdefault("fish", {})["reference_id"] = ref_id
+                        config_dirty = True
+            if config_dirty:
+                save_config(cfg)
+
+            with fish_engine.create_client() as client:
+                for s_idx, action in enumerate(speech_actions):
+                    if s_idx > 0 and delay_sec > 0:
+                        time.sleep(delay_sec)
+                    vkey = action["voice_key"]
+                    spd = float(action["speed"])
+                    try:
+                        wav_bytes, need_local_speed = fish_engine.synthesize_wav(
+                            api_key=api_key,
+                            text=action["text_raw"],
+                            reference_id=fish_ref_ids_used[vkey],
+                            model=fish_model_used,
+                            speed=spd,
+                            client=client,
+                        )
+                    except fish_engine.FishAudioError as exc:
+                        print(f"错误: {exc}", file=sys.stderr)
+                        return 1
+                    chunk_wav = tmp_dir / f"fish_{s_idx:04d}.wav"
+                    chunk_wav.write_bytes(wav_bytes)
+                    clip = audio_post.load_audio_mono(chunk_wav, target_sr=sr)
+                    if need_local_speed and abs(spd - 1.0) > 0.01:
+                        clip = audio_post.apply_speed_atempo(clip, sr, spd)
+                    speech_audios[id(action)] = clip
 
         elif engine_used == "local":
-            local_cfg = voice_cfg.get("local") or {}
-            ref_audio = ref_audio_override or resolve_asset_path(str(local_cfg.get("ref_audio") or ""))
-            ref_text = (
-                args.ref_text
-                if args.ref_text is not None
-                else str(local_cfg.get("ref_text") or "").strip()
-            )
-            language = str(voice_cfg.get("language") or "Chinese")
             model_id_or_path = (
                 local_model_dir
                 if local_model_dir
                 else str(defaults.get("local_model_id") or "Qwen/Qwen3-TTS-12Hz-0.6B-Base")
             )
             if speech_actions:
+                speakers_payload: dict[str, dict[str, Any]] = {}
+                for vkey, vcfg in active_voices:
+                    local_cfg = vcfg.get("local") or {}
+                    ref_audio = (
+                        ref_audio_override
+                        if ref_audio_override and len(active_voices) == 1
+                        else resolve_asset_path(str(local_cfg.get("ref_audio") or ""))
+                    )
+                    ref_text = (
+                        args.ref_text
+                        if args.ref_text is not None and len(active_voices) == 1
+                        else str(local_cfg.get("ref_text") or "").strip()
+                    )
+                    speakers_payload[vkey] = {
+                        "ref_audio": ref_audio,
+                        "ref_text": ref_text,
+                        "language": str(vcfg.get("language") or "Chinese"),
+                    }
                 try:
-                    wav_paths = local_qwen_engine.synthesize_batch(
+                    wav_paths = local_qwen_engine.synthesize_multi_speaker_batch(
                         scripts_dir=SCRIPTS_DIR,
-                        chunks=[a["text_plain"] for a in speech_actions],
-                        ref_audio=ref_audio,
-                        ref_text=ref_text,
-                        language=language,
+                        items=[
+                            {"voice_key": a["voice_key"], "text": a["text_plain"]}
+                            for a in speech_actions
+                        ],
+                        speakers=speakers_payload,
                         model_id_or_path=model_id_or_path,
                         work_dir=tmp_dir,
                     )
@@ -613,17 +762,18 @@ def cmd_synth(args: argparse.Namespace) -> int:
                     return 1
                 for action, wav_path in zip(speech_actions, wav_paths):
                     clip = audio_post.load_audio_mono(wav_path, target_sr=sr)
-                    if abs(speed - 1.0) > 0.01:
-                        clip = audio_post.apply_speed_atempo(clip, sr, speed)
+                    spd = float(action["speed"])
+                    if abs(spd - 1.0) > 0.01:
+                        clip = audio_post.apply_speed_atempo(clip, sr, spd)
                     speech_audios[id(action)] = clip
 
         elif engine_used == "mock":
             for action in speech_actions:
                 clip = mock_engine.synthesize_mock(
                     text=action["text_plain"],
-                    voice_key=voice_key,
+                    voice_key=action["voice_key"],
                     sr=sr,
-                    speed=speed,
+                    speed=float(action["speed"]),
                 )
                 speech_audios[id(action)] = clip
         else:
@@ -673,6 +823,17 @@ def cmd_synth(args: argparse.Namespace) -> int:
             )
 
         stitched, subtitles = audio_post.stitch_timeline(events, sr=sr)
+
+        if args.bgm:
+            stitched = audio_post.mix_bgm(
+                voice_audio=stitched,
+                sr=sr,
+                bgm_path=Path(args.bgm),
+                bgm_gain_db=float(args.bgm_vol),
+                fade_sec=float(args.bgm_fade),
+            )
+            bgm_applied = True
+
         out_path = Path(args.out)
         export_meta = audio_post.export_audio(
             audio=stitched,
@@ -697,10 +858,13 @@ def cmd_synth(args: argparse.Namespace) -> int:
         "sample_rate": export_meta["sample_rate"],
         "size_bytes": export_meta["size_bytes"],
         "loudnorm_applied": export_meta["loudnorm_applied"],
-        "voice": voice_key,
+        "bgm_applied": bgm_applied,
+        "voice": primary_voice_key,
+        "voices_used": voices_used,
         "engine_used": engine_used,
         "fish_model": fish_model_used or None,
-        "fish_reference_id": fish_ref_id_used or None,
+        "fish_reference_id": fish_ref_ids_used.get(primary_voice_key) or None,
+        "fish_reference_ids": fish_ref_ids_used or None,
         "segments_count": len(speech_actions),
         "subtitles_count": len(subtitles),
         "warnings": warnings,
@@ -711,8 +875,10 @@ def cmd_synth(args: argparse.Namespace) -> int:
     else:
         print(f"生成完成: {summary['audio_path']}")
         print(
-            f"  音色: {voice_key} | 引擎: {engine_used}"
-            f" | 时长: {summary['duration_sec']:.2f}s | 响度归一化: {'是' if summary['loudnorm_applied'] else '否'}"
+            f"  音色: {', '.join(voices_used)} | 引擎: {engine_used}"
+            f" | 时长: {summary['duration_sec']:.2f}s"
+            f" | BGM: {'是' if bgm_applied else '否'}"
+            f" | 响度归一化: {'是' if summary['loudnorm_applied'] else '否'}"
         )
         if srt_path_str:
             print(f"  字幕: {srt_path_str} ({len(subtitles)} 条)")
@@ -786,8 +952,9 @@ def cmd_extract_ref(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dub.py",
-        description="双引擎梗音色配音 CLI（Fish Audio 云端 + 本地 RTX 4060 Qwen3-TTS）",
+        description="双引擎梗音色配音 CLI（Fish Audio 云端 + 本地 Qwen3-TTS）",
     )
+    parser.add_argument("--version", action="version", version=f"meme-voice-dub {VERSION}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_doc = sub.add_parser("doctor", help="检查 FFmpeg、Fish API、本地模型、音色与音效就绪状态")
@@ -805,35 +972,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_cfg.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_cfg.set_defaults(func=cmd_config_fish)
 
-    p_search = sub.add_parser("search-fish", help="搜索 Fish Audio 音色模型并可选绑定到 voices.yaml")
-    p_search.add_argument("query", help="搜索关键词，如：凑企鹅、哈基米、曼波")
+    p_search = sub.add_parser("search-fish", help="搜索 Fish Audio 音色模型并绑定或新增到 voices.yaml")
+    p_search.add_argument("query", help="搜索关键词，如：凑企鹅、哈基米、曼波、派蒙")
     p_search.add_argument("--language", default=None, help="可选语言过滤，如 zh、ja、en")
     p_search.add_argument("--limit", type=int, default=10, help="返回条数（默认 10）")
     p_search.add_argument("--self-only", action="store_true", help="仅搜索自己账号下的模型")
-    p_search.add_argument("--bind", default=None, help="绑定到指定音色键（如 couqie / hajimi / manbo）")
+    p_search.add_argument("--bind", default=None, help="绑定到已有音色键，或不存在时自动新增该音色键（如 paimon）")
     p_search.add_argument("--pick", type=int, default=1, help="绑定第几个搜索结果（从 1 开始，默认 1）")
+    p_search.add_argument("--aliases", default=None, help="新增音色时的额外别名（逗号分隔）")
+    p_search.add_argument("--speed", type=float, default=None, help="绑定/新增音色时的默认语速")
     p_search.add_argument("--json", action="store_true", help="输出 JSON 格式")
     p_search.set_defaults(func=cmd_search_fish)
 
-    p_synth = sub.add_parser("synth", help="生成视频配音音频（可选同步输出 SRT 字幕）")
-    p_synth.add_argument("--voice", required=True, help="音色键或别名，如：凑企鹅、哈基米、曼波、couqie")
+    p_synth = sub.add_parser("synth", help="生成视频配音音频（支持多角色切换、BGM 混音与同步 SRT）")
+    p_synth.add_argument("--voice", default=None, help="默认音色键或别名（若文案以 [voice:...] 开头可省略）")
     text_group = p_synth.add_mutually_exclusive_group(required=True)
     text_group.add_argument("--text", help="要合成的文案文本")
-    text_group.add_argument("--text-file", help="UTF-8 文案文件路径（推荐，避免 PowerShell 引号转义）")
+    text_group.add_argument("--text-file", help="UTF-8/UTF-8-BOM 文案文件路径（推荐）")
     p_synth.add_argument("--out", required=True, help="输出音频路径（支持 .mp3 / .wav）")
     p_synth.add_argument("--engine", choices=["auto", "fish", "local", "mock"], default="auto")
     p_synth.add_argument("--fish-model", default=None, help="如 s2.1-pro-free / s3-pro / s2.1-pro")
-    p_synth.add_argument("--reference-id", default=None, help="临时覆盖 Fish Audio reference_id")
+    p_synth.add_argument("--reference-id", default=None, help="临时覆盖 Fish Audio reference_id（单音色时生效）")
     p_synth.add_argument("--auto-bind", action="store_true", help="自动搜索到 Fish 模型时写入 voices.yaml")
-    p_synth.add_argument("--ref-audio", default=None, help="临时覆盖本地克隆参考干音路径")
-    p_synth.add_argument("--ref-text", default=None, help="临时覆盖本地克隆参考台词")
+    p_synth.add_argument("--ref-audio", default=None, help="临时覆盖本地克隆参考干音路径（单音色时生效）")
+    p_synth.add_argument("--ref-text", default=None, help="临时覆盖本地克隆参考台词（单音色时生效）")
     p_synth.add_argument("--local-model", default=None, help="临时覆盖本地 Qwen3-TTS 模型 ID 或目录")
-    p_synth.add_argument("--speed", type=float, default=None, help="语速倍率（默认取音色预设）")
-    p_synth.add_argument("--pause", type=float, default=None, help="句间停顿秒数（默认取音色预设）")
+    p_synth.add_argument("--speed", type=float, default=None, help="全局覆盖语速倍率（默认取各音色预设）")
+    p_synth.add_argument("--pause", type=float, default=None, help="全局覆盖句间停顿秒数（默认取各音色预设）")
     p_synth.add_argument("--max-chars", type=int, default=None, help="单段字幕最大字数（默认 22）")
+    p_synth.add_argument("--bgm", default=None, help="可选背景音乐文件（自动循环/裁剪并淡入淡出）")
+    p_synth.add_argument("--bgm-vol", type=float, default=-18.0, help="BGM 相对人声的 dB 音量（默认 -18）")
+    p_synth.add_argument("--bgm-fade", type=float, default=1.2, help="BGM 淡入淡出时长秒数（默认 1.2）")
     p_synth.add_argument("--no-loudnorm", action="store_true", help="关闭 -14 LUFS 响度归一化")
     p_synth.add_argument("--srt", action="store_true", help="在输出音频同目录生成同名 .srt 字幕")
     p_synth.add_argument("--srt-out", default=None, help="自定义 .srt 输出路径")
+    p_synth.add_argument("--speaker-prefix", action="store_true", help="SRT 字幕前添加角色名前缀（适合多人小剧场）")
     p_synth.add_argument("--sfx-captions", action="store_true", default=True, help="SRT 中包含音效字幕（默认开启）")
     p_synth.add_argument("--no-sfx-captions", action="store_true", help="SRT 中隐藏音效字幕")
     p_synth.add_argument(
